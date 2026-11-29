@@ -21,9 +21,11 @@
 #define DUALSHOCK4_PEER_NAME   CONFIG_DUALSHOCK4_PEER_NAME
 #define SCAN_DURATION_SECONDS  5
 
-/* After a reset, reconnect to the last-known controller for this long before
- * falling back to a fresh discovery scan. */
-#define RECONNECT_TIMEOUT_MS   10000
+/* How many inquiry rounds to run at boot before we stop scanning and simply
+ * stay connectable. Continuous inquiry eventually deadlocks the Bluedroid VHCI
+ * interface (the HCI task gets stuck in transmit), so scanning must be bounded;
+ * a bonded DS4 reconnects on its own without any host scan. */
+#define BOOT_SCAN_MAX          5
 
 /* A DS4/DualSense in pairing mode alternates inquiry/page scan, so a single page
  * can time out even when the controller is connectable. Retry the open. */
@@ -73,19 +75,6 @@ static esp_err_t nvs_save_bda(const uint8_t bda[6])
     return err;
 }
 
-static bool nvs_load_bda(uint8_t bda[6])
-{
-    nvs_handle_t handle;
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
-        return false;
-    }
-
-    size_t len = 6;
-    esp_err_t err = nvs_get_blob(handle, NVS_KEY_BDA, bda, &len);
-    nvs_close(handle);
-    return (err == ESP_OK && len == 6);
-}
-
 static void signal_reconn(EventBits_t bits)
 {
     if (s_reconn_evt != NULL) {
@@ -102,6 +91,7 @@ static void on_hid_event(const bluetooth_hid_event_data_t *evt, void *arg)
     case BLUETOOTH_HID_OPEN:
         if (evt->status == ESP_OK) {
             self->connected = true;
+            self->dev = evt->dev;   /* keep the handle so output reports can be sent */
             signal_reconn(RECONN_BIT_CONNECTED);
 
             /* Remember the address so the next boot can reconnect directly. */
@@ -180,6 +170,10 @@ static open_result_t open_once(dualshock4_esp32_btc_t *self, const uint8_t bda[6
 
     self->dev = bluetooth_service_hid_open(bda, ESP_HID_TRANSPORT_BT, 0);
     if (self->dev == NULL) {
+        /* esp_hidh_dev_open() returns NULL when a device with this address is
+         * already in its list — typically a device-initiated reconnect that is
+         * still in flight. Leave it alone: the OPEN/CLOSE callback owns the
+         * outcome and will set/clear `connected`. */
         return OPEN_FAILED;
     }
 
@@ -194,18 +188,19 @@ static open_result_t open_once(dualshock4_esp32_btc_t *self, const uint8_t bda[6
     }
 
     if (bits & RECONN_BIT_FAILED) {
-        /* The OPEN-error / CLOSE handler already freed the device. */
+        /* An OPEN-error or CLOSE event already fired; the event handler has
+         * freed the device (or is about to). Nothing more to do here. */
         return OPEN_FAILED;
     }
 
-    /* Timed out before any event: abort the in-flight connection and force-free
-     * the device entry. esp_hid keeps the entry after a failed page, which would
-     * otherwise make the next open fail with "Already Connected". */
+    /* Timed out before any event: drop the half-open device entry so the next
+     * attempt can create a fresh one, and clear any lingering CONNECTING state
+     * at the Bluedroid HID-host layer so the next open is not refused as BUSY. */
     if (self->dev != NULL) {
-        bluetooth_service_hid_close(self->dev);
         bluetooth_service_hid_free_force(self->dev);
         self->dev = NULL;
     }
+    bluetooth_service_hid_unplug_force(bda);
     return OPEN_TIMEOUT;
 }
 
@@ -261,40 +256,33 @@ static void scan_and_connect(dualshock4_esp32_btc_t *self)
     }
 }
 
-/* Attempt a direct reconnect to `bda`. Blocks up to RECONNECT_TIMEOUT_MS for the
- * asynchronous OPEN/CLOSE result. Returns true if the controller connected. */
-static bool try_reconnect(dualshock4_esp32_btc_t *self, const uint8_t bda[6])
-{
-    return open_once(self, bda, RECONNECT_TIMEOUT_MS) == OPEN_CONNECTED;
-}
-
 static void connect_task(void *arg)
 {
     dualshock4_esp32_btc_t *self = (dualshock4_esp32_btc_t *)arg;
-    uint8_t bda[6];
+    int scans_done = 0;
 
-    /* Prefer reconnecting to the controller we used last time; only scan when
-     * that address is unknown or the controller did not answer in time. */
-    if (nvs_load_bda(bda)) {
-        ESP_LOGI(TAG, "reconnecting to " ESP_BD_ADDR_STR " (up to %u ms)",
-                 ESP_BD_ADDR_HEX(bda), (unsigned)RECONNECT_TIMEOUT_MS);
-        if (try_reconnect(self, bda)) {
-            ESP_LOGI(TAG, "reconnected");
-            vTaskDelete(NULL);
-            return;
+    /* Run for the lifetime of the transport. We never page a stored address:
+     * host-initiated pages to a DS4 that is off or already reconnecting leave
+     * the Bluedroid HID host wedged (SDP/page timeout -> "BUSY" / "already
+     * connected" on every later open). We also only scan a bounded number of
+     * times: continuous inquiry deadlocks the VHCI interface. After the initial
+     * scans we stay connectable and let the DS4 re-initiate the link, which the
+     * HID callback turns into a `connected` transition. */
+    for (;;) {
+        if (self->connected) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
         }
-        ESP_LOGW(TAG, "reconnect failed; falling back to scan");
-    }
 
-    /* Keep scanning until the controller is put in pairing mode and connects. */
-    while (!self->connected) {
-        scan_and_connect(self);
-        if (!self->connected) {
-            vTaskDelay(pdMS_TO_TICKS(3000));
+        if (scans_done < BOOT_SCAN_MAX) {
+            scans_done++;
+            scan_and_connect(self);
         }
-    }
 
-    vTaskDelete(NULL);
+        /* Brief pause; once the initial scans are done this just keeps us
+         * connectable for device-initiated reconnects. */
+        vTaskDelay(pdMS_TO_TICKS(3000));
+    }
 }
 
 static int esp32_btc_open(dualshock4_transport_t *t, const dualshock4_sink_t *sink)
