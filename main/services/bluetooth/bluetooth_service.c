@@ -537,6 +537,17 @@ esp_err_t bluetooth_service_init(bluetooth_mode_t mode)
 
     s_mode = mode;
     s_initialized = true;
+
+    /* The Bluedroid HCI task logs "ACL queue high watermark" once per dropped
+     * packet; when the queue overflows on (re)connect this floods the console
+     * UART and blocks the HCI task inside vprintf, which deadlocks the whole BT
+     * stack and trips the task watchdog. Keep the noisy BT stack tags at ERROR;
+     * our own diagnostics and the esp_hid host ("BT_HIDH") stay at INFO/WARN. */
+    esp_log_level_set("BT_HCI", ESP_LOG_ERROR);
+    esp_log_level_set("BT_APPL", ESP_LOG_ERROR);
+    esp_log_level_set("BT_BTC", ESP_LOG_ERROR);
+    esp_log_level_set("BT_SDP", ESP_LOG_ERROR);
+
     ESP_LOGI(TAG, "initialized (mode=%d), own addr: " ESP_BD_ADDR_STR,
              mode, ESP_BD_ADDR_HEX(esp_bt_dev_get_address()));
     return ESP_OK;
@@ -648,6 +659,21 @@ void bluetooth_service_hid_free_force(esp_hidh_dev_t *dev)
     if (dev != NULL) {
         esp_hidh_dev_free_inner(dev);
     }
+}
+
+/* Bluedroid HID host can get wedged in BTC_HH_DEV_CONNECTING after a page times
+ * out (the OPEN_EVT never arrives), which makes every later open fail with
+ * "BUSY". A virtual-cable unplug on the pending address resets that state. */
+extern esp_err_t esp_bt_hid_host_virtual_cable_unplug(esp_bd_addr_t bd_addr);
+
+void bluetooth_service_hid_unplug_force(const uint8_t bda[6])
+{
+    if (bda == NULL) {
+        return;
+    }
+    esp_bd_addr_t addr;
+    memcpy(addr, bda, sizeof(addr));
+    esp_bt_hid_host_virtual_cable_unplug(addr);
 }
 
 esp_err_t bluetooth_service_hid_send_output(esp_hidh_dev_t *dev, size_t map_index, size_t report_id,

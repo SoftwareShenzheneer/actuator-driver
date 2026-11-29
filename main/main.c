@@ -250,6 +250,7 @@ static gamepad_conn_state_t s_conn = GAMEPAD_CONN_DISCONNECTED;
  * the output report periodically to keep the connection alive. */
 #define DS4_KEEPALIVE_INTERVAL_MS 2000
 #define DS4_LOG_INTERVAL_MS 5000
+#define DS4_STATUS_INTERVAL_MS 50   /* host-link status throttle (20 Hz) */
 
 static void keepalive_timer_cb(TimerHandle_t timer)
 {
@@ -269,12 +270,19 @@ static void on_report(const dualshock4_state_t *state, void *user)
     float r2_vel = foc_trigger_to_velocity(analog.trigger_r2);
     foc_set_velocity(s_foc, FOC_MOTOR_RIGHT, r2_vel);
     foc_set_velocity(s_foc, FOC_MOTOR_LEFT,  r2_vel);
-    send_status(s_conn);
 
-    /* Throttle: full 0x11 reports arrive at 250 Hz; logging every one floods the
-     * UART. Print a snapshot once every DS4_LOG_INTERVAL_MS. */
-    static TickType_t last_log = 0;
+    /* Host-link status is a small UART frame; sending it on every input report
+     * adds needless load to the input path. 20 Hz is plenty for the controller. */
+    static TickType_t last_status = 0;
     TickType_t now = xTaskGetTickCount();
+    if ((now - last_status) >= pdMS_TO_TICKS(DS4_STATUS_INTERVAL_MS)) {
+        last_status = now;
+        send_status(s_conn);
+    }
+
+    /* Throttle: full 0x11 reports arrive at high rate; logging every one floods
+     * the UART. Print a snapshot once every DS4_LOG_INTERVAL_MS. */
+    static TickType_t last_log = 0;
     if ((now - last_log) < pdMS_TO_TICKS(DS4_LOG_INTERVAL_MS)) {
         return;
     }

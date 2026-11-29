@@ -87,8 +87,10 @@
 
 /* BT poll interval (lower 6 bits of hw_control). A non-zero value is what makes
  * a genuine DS4 switch from the minimal 0x01 input report to the full 0x11 one.
- * 4 ms matches the Linux driver default (DS4_BT_DEFAULT_POLL_INTERVAL_MS). */
-#define OUT_BT_POLL_INTERVAL_4MS  0x04u
+ * 10 ms (100 Hz) instead of the Linux default 4 ms (250 Hz): 250 Hz floods the
+ * Bluedroid ACL queue and the esp_hid host's per-event malloc, which wedges the
+ * HCI task. 100 Hz is still far above what the actuator control loop needs. */
+#define OUT_BT_POLL_INTERVAL_10MS  0x0Au
 
 /* valid_flag0 bits. */
 #define OUT_VALID_MOTOR   0x01
@@ -225,7 +227,7 @@ void dualshock4_report_build_output(const dualshock4_output_t *output, uint8_t *
     memset(payload, 0, DUALSHOCK4_OUTPUT_REPORT_LEN);
 
     /* Tell the controller this report has HID data and a valid CRC32. */
-    payload[OUT_HW_CONTROL] = OUT_HWCTL_HID | OUT_HWCTL_CRC32 | OUT_BT_POLL_INTERVAL_4MS;
+    payload[OUT_HW_CONTROL] = OUT_HWCTL_HID | OUT_HWCTL_CRC32 | OUT_BT_POLL_INTERVAL_10MS;
 
     /* Enable both rumble and lightbar, and fill them in. */
     payload[OUT_VALID_FLAG0] = OUT_VALID_MOTOR | OUT_VALID_LED;
